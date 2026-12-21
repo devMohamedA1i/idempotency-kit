@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from .core import MemoryIdempotencyStore, StoredResponse, payload_hash
+
+
+def _principal_hash(request) -> str:
+    raw = request.headers.get("x-api-key") or request.headers.get("x-user-id")
+    if not raw:
+        return "anonymous"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 class IdempotencyMiddleware(BaseHTTPMiddleware):
@@ -24,15 +34,12 @@ class IdempotencyMiddleware(BaseHTTPMiddleware):
         key = request.headers.get(self.header_name)
         if not key:
             return await call_next(request)
+        raw_body = await request.body()
         try:
-            payload = await request.json()
-        except Exception:
-            payload = {"_raw_len": len(await request.body())}
-        scope = f"{request.method}:{request.url.path}"
-        principal = (
-            request.headers.get("x-api-key") or request.headers.get("x-user-id") or "anonymous"
-        )
-        scope = f"{scope}:{principal}"
+            payload = json.loads(raw_body) if raw_body else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            payload = {"_raw_sha256": hashlib.sha256(raw_body).hexdigest()}
+        scope = f"{request.method}:{request.url.path}:{_principal_hash(request)}"
         acquired = await self.store.acquire(scope, key, payload_hash(payload))
         if acquired.status == "conflict":
             return JSONResponse(
@@ -51,8 +58,12 @@ class IdempotencyMiddleware(BaseHTTPMiddleware):
                 media_type=saved.content_type,
                 headers=headers,
             )
-        response = await call_next(request)
-        body = b"".join([chunk async for chunk in response.body_iterator])
+        try:
+            response = await call_next(request)
+            body = b"".join([chunk async for chunk in response.body_iterator])
+        except Exception:
+            await self.store.fail(scope, key)
+            raise
         headers = tuple(
             (k, v)
             for k, v in response.headers.items()

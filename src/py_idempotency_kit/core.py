@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import time
 from dataclasses import dataclass
@@ -56,7 +57,7 @@ class MemoryIdempotencyStore:
             if record is None:
                 self._records[ident] = _Record(digest, "in_progress", self.clock())
                 return AcquireResult("created")
-            if record.payload_hash != digest:
+            if not hmac.compare_digest(record.payload_hash, digest):
                 return AcquireResult("conflict")
             if record.state == "completed" and record.response is not None:
                 return AcquireResult("replay", record.response)
@@ -103,7 +104,7 @@ class RedisIdempotencyStore:
         if raw is None:
             return AcquireResult("in_progress")
         data = _json.loads(raw)
-        if data.get("payload_hash") != digest:
+        if not hmac.compare_digest(str(data.get("payload_hash") or ""), digest):
             return AcquireResult("conflict")
         if data.get("state") == "completed":
             saved = data["response"]
